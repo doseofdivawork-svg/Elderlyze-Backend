@@ -10,9 +10,8 @@ import path from "path";
 import fs from "fs";
 import { fileURLToPath } from "url";
 import OpenAI from "openai";
-import nodemailer from "nodemailer";
 
-/* ========================== ENV / BOOTSTRAP ========================== */
+// --- load .env robustly (Server/.env or project root .env) ---
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const serverEnv = path.join(__dirname, ".env");
@@ -23,137 +22,28 @@ else dotenv.config();
 
 const MONGO_URI = process.env.MONGO_URI || "mongodb://127.0.0.1:27017/elderlyze";
 const JWT_SECRET = process.env.JWT_SECRET || "dev_secret";
-const PORT = process.env.PORT || 4000;
 
+// --- sanitize OPENAI key (handles BOM/CRLF/zero-width, etc.) ---
 function cleanKey(k = "") {
   return String(k).replace(/^\uFEFF/, "").replace(/[^\x20-\x7E]/g, "").trim();
 }
 const RAW_OPENAI_KEY = process.env.OPENAI_API_KEY || "";
 const OPENAI_API_KEY = cleanKey(RAW_OPENAI_KEY);
 
-// Normalize mail envs (strip spaces in app password)
-const GMAIL_USER = (process.env.GMAIL_USER || "").trim();
-const GMAIL_APP_PASSWORD = (process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "").trim();
+const PORT = process.env.PORT || 4000;
 
-function normEmail(e) {
-  return String(e || "").trim().toLowerCase();
-}
-function escapeRegex(s = "") {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-function makeCode(len = 6) {
-  const min = 10 ** (len - 1);
-  return String(Math.floor(min + Math.random() * (9 * min)));
-}
-function maskEmail(e = "") {
-  const [u, d] = e.split("@");
-  if (!u || !d) return e;
-  const dom = d.replace(/^(.)(.*)(\..*)$/, (_, a, b, c) => a + "***" + c);
-  return (u[0] || "") + "***@" + dom;
-}
-
-/* ============================== APP ============================== */
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "1mb" }));
 app.use(morgan("dev"));
 
-/* ============================== MAIL ============================= */
-let transporter = null;
-let GMAIL_OK = false;
-let MAIL_STRATEGY = "";
+/* ============================= MODELS ============================= */
 
-// Log env presence (masked)
-console.log("[mail] GMAIL_USER:", GMAIL_USER ? maskEmail(GMAIL_USER) : "<empty>");
-console.log("[mail] GMAIL_APP_PASSWORD length:", GMAIL_APP_PASSWORD.length || 0);
-
-async function initMail() {
-  if (!GMAIL_USER || !GMAIL_APP_PASSWORD) {
-    console.warn("[mail] Missing GMAIL_USER or GMAIL_APP_PASSWORD in .env");
-    return;
-  }
-
-  const configs = [
-    {
-      // Primary: Gmail SMTP SSL (most reliable)
-      host: "smtp.gmail.com",
-      port: 465,
-      secure: true,
-      auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD },
-    },
-    {
-      // Fallback: service shortcut
-      service: "gmail",
-      auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD },
-    },
-    {
-      // Fallback: Gmail TLS
-      host: "smtp.gmail.com",
-      port: 587,
-      secure: false,
-      auth: { user: GMAIL_USER, pass: GMAIL_APP_PASSWORD },
-    },
-  ];
-
-  for (const cfg of configs) {
-    try {
-      const t = nodemailer.createTransport(cfg);
-      await t.verify();
-      transporter = t;
-      GMAIL_OK = true;
-      MAIL_STRATEGY = cfg.service ? "service:gmail" : `smtp:${cfg.host}:${cfg.port}`;
-      console.log("[mail] Transport verified via", MAIL_STRATEGY);
-      return;
-    } catch (err) {
-      console.warn("[mail] Transport failed:", cfg.service ? "service:gmail" : `${cfg.host}:${cfg.port}`, "-", err?.message || err);
-    }
-  }
-  console.error("[mail] All mail transports failed. Emails disabled.");
-}
-await initMail();
-
-async function sendMail({ to, subject, body }) {
-  if (!GMAIL_OK || !transporter) throw new Error("Email is not configured on server");
-  try {
-    await transporter.sendMail({
-      from: `"Elderlyze" <${GMAIL_USER}>`,
-      to,
-      subject,
-      text: body,
-    });
-  } catch (e) {
-    console.error("[mail] sendMail failed:", e?.message || e);
-    throw new Error("Email send failed");
-  }
-}
-
-// Mail health + test endpoints
-app.get("/api/_health/mail", (_req, res) => {
-  res.json({
-    ok: GMAIL_OK,
-    strategy: MAIL_STRATEGY || null,
-    user: GMAIL_USER ? maskEmail(GMAIL_USER) : null,
-  });
-});
-app.post("/api/_mail/test", async (_req, res) => {
-  try {
-    await sendMail({
-      to: GMAIL_USER,
-      subject: "Elderlyze test email",
-      body: "This is a test email from Elderlyze server.",
-    });
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(500).json({ ok: false, message: e.message || "send failed" });
-  }
-});
-
-/* ============================= MODELS ============================ */
 // Users
 const userSchema = new mongoose.Schema(
   {
     name: String,
-    email: { type: String, unique: true, index: true, lowercase: true, trim: true },
+    email: { type: String, unique: true, index: true },
     password: String,
   },
   { timestamps: true }
@@ -166,7 +56,7 @@ userSchema.methods.toSafeJSON = function () {
 };
 const User = mongoose.model("User", userSchema);
 
-// Profiles
+// Profiles (separate doc)
 const profileSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", unique: true, index: true },
@@ -185,22 +75,34 @@ const medicineSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true, required: true },
     name: { type: String, required: true, trim: true },
-    schedule: { type: String, default: "" },
+
+    // ✅ matches client key exactly
+    schedule: { type: String, default: "" }, // e.g., "twice daily"
+
     mealTiming: { type: String, enum: ["Before meal", "After meal"], default: "Before meal" },
+
+    // ✅ allow up to 10 like the UI
     timesPerDay: { type: Number, min: 1, max: 10, default: 1 },
-    times: { type: [String], default: [] }, // "HH:mm"
+
+    // Array of "HH:mm" 24h strings (e.g., "08:00", "16:30")
+    times: { type: [String], default: [] },
+
     startDate: { type: Date, default: null },
     endDate: { type: Date, default: null },
+
     remindersOn: { type: Boolean, default: false },
   },
   { timestamps: true }
 );
+
+// keep server-side sanity check
 medicineSchema.pre("save", function (next) {
   if (this.timesPerDay && Array.isArray(this.times) && this.times.length !== this.timesPerDay) {
     return next(new Error("times length must equal timesPerDay"));
   }
   next();
 });
+
 const Medicine = mongoose.model("Medicine", medicineSchema);
 
 // Chats
@@ -222,62 +124,8 @@ const chatSchema = new mongoose.Schema(
 );
 const Chat = mongoose.model("Chat", chatSchema);
 
-// SOS models (used by guardian summary)
-const sosSettingsSchema = new mongoose.Schema(
-  {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", unique: true, index: true },
-    autoEnabled: { type: Boolean, default: false },
-    inactivityHours: { type: Number, default: 3 },
-    lastHeartbeatAt: { type: Date, default: null },
-    contacts: [
-      {
-        name: String,
-        relation: String,
-        email: String,
-        phone: String,
-      },
-    ],
-  },
-  { timestamps: true }
-);
-const SOSSettings = mongoose.model("SOSSettings", sosSettingsSchema);
+/* ========================== MIDDLEWARE =========================== */
 
-const sosAlertSchema = new mongoose.Schema(
-  {
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true },
-    reason: String,
-  },
-  { timestamps: true }
-);
-const SOSAlert = mongoose.model("SOSAlert", sosAlertSchema);
-
-// Guardian pending / links
-const guardianPendingSchema = new mongoose.Schema(
-  {
-    name: String,
-    email: { type: String, lowercase: true, trim: true },
-    passwordHash: String,
-    child: { type: mongoose.Schema.Types.ObjectId, ref: "User", required: true },
-    codeHash: String,
-    expiresAt: Date,
-    attempts: { type: Number, default: 0 },
-  },
-  { timestamps: true }
-);
-const GuardianPending = mongoose.model("GuardianPending", guardianPendingSchema);
-
-const guardianLinkSchema = new mongoose.Schema(
-  {
-    guardian: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true, required: true },
-    child: { type: mongoose.Schema.Types.ObjectId, ref: "User", index: true, required: true },
-    status: { type: String, enum: ["active", "revoked"], default: "active" },
-  },
-  { timestamps: true }
-);
-guardianLinkSchema.index({ guardian: 1, child: 1 }, { unique: true });
-const GuardianLink = mongoose.model("GuardianLink", guardianLinkSchema);
-
-/* ============================ MIDDLEWARE =========================== */
 function requireAuth(req, res, next) {
   const auth = req.headers.authorization || "";
   const token = auth.startsWith("Bearer ") ? auth.slice(7) : null;
@@ -291,20 +139,18 @@ function requireAuth(req, res, next) {
   }
 }
 
-/* =============================== AUTH ============================== */
+/* ============================= AUTH ============================== */
+
 app.post("/api/auth/signup", async (req, res) => {
   try {
     const { name, email, password } = req.body || {};
     if (!name || !email || !password || password.length < 6) {
       return res.status(400).json({ message: "Invalid details" });
     }
-    const e = normEmail(email);
-
-    const existing = await User.findOne({ email: { $regex: `^${escapeRegex(e)}$`, $options: "i" } });
+    const existing = await User.findOne({ email });
     if (existing) return res.status(409).json({ message: "Email already exists" });
-
     const hash = await bcrypt.hash(password, 10);
-    await User.create({ name, email: e, password: hash });
+    await User.create({ name, email, password: hash });
     return res.status(201).json({ message: "Account created" });
   } catch (e) {
     console.error(e);
@@ -318,10 +164,8 @@ app.post("/api/auth/login", async (req, res) => {
     if (!email || !password || typeof password !== "string") {
       return res.status(400).json({ message: "Email and password are required" });
     }
-    const e = normEmail(email);
-    const user = await User.findOne({ email: { $regex: `^${escapeRegex(e)}$`, $options: "i" } });
+    const user = await User.findOne({ email });
     if (!user || !user.password) return res.status(401).json({ message: "Invalid credentials" });
-
     const ok = await bcrypt.compare(password, user.password);
     if (!ok) return res.status(401).json({ message: "Invalid credentials" });
 
@@ -333,21 +177,8 @@ app.post("/api/auth/login", async (req, res) => {
   }
 });
 
-app.post("/api/auth/change-password", requireAuth, async (req, res) => {
-  const { currentPassword, newPassword } = req.body || {};
-  if (!currentPassword || !newPassword || newPassword.length < 6) {
-    return res.status(400).json({ message: "Invalid password data" });
-  }
-  const user = await User.findById(req.userId);
-  if (!user) return res.status(404).json({ message: "Not found" });
-  const ok = await bcrypt.compare(currentPassword, user.password);
-  if (!ok) return res.status(401).json({ message: "Current password is incorrect" });
-  user.password = await bcrypt.hash(newPassword, 10);
-  await user.save();
-  return res.json({ message: "Password updated" });
-});
+/* ============================ PROFILE ============================ */
 
-/* ============================== PROFILE ============================= */
 app.get("/api/profile", requireAuth, async (req, res) => {
   const u = await User.findById(req.userId).select("name email");
   if (!u) return res.status(404).json({ message: "Not found" });
@@ -365,7 +196,9 @@ app.get("/api/profile", requireAuth, async (req, res) => {
 
 app.put("/api/profile", requireAuth, async (req, res) => {
   const { name, phone, address, emergencyContact, medicalInfo, dob } = req.body || {};
-  if (name !== undefined) await User.findByIdAndUpdate(req.userId, { $set: { name } });
+  if (name !== undefined) {
+    await User.findByIdAndUpdate(req.userId, { $set: { name } });
+  }
 
   const update = {};
   if (phone !== undefined) update.phone = phone;
@@ -392,7 +225,22 @@ app.put("/api/profile", requireAuth, async (req, res) => {
   });
 });
 
-/* ============================== OPENAI ============================== */
+app.post("/api/auth/change-password", requireAuth, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (!currentPassword || !newPassword || newPassword.length < 6) {
+    return res.status(400).json({ message: "Invalid password data" });
+  }
+  const user = await User.findById(req.userId);
+  if (!user) return res.status(404).json({ message: "Not found" });
+  const ok = await bcrypt.compare(currentPassword, user.password);
+  if (!ok) return res.status(401).json({ message: "Current password is incorrect" });
+  user.password = await bcrypt.hash(newPassword, 10);
+  await user.save();
+  return res.json({ message: "Password updated" });
+});
+
+/* ====================== OPENAI (robust setup) ===================== */
+
 console.log(
   "[boot] OPENAI key prefix:",
   OPENAI_API_KEY ? OPENAI_API_KEY.slice(0, 10) + "..." : "<empty>",
@@ -402,16 +250,19 @@ console.log(
 if (!OPENAI_API_KEY || !OPENAI_API_KEY.startsWith("sk-")) {
   console.error("OPENAI_API_KEY is missing or malformed. Fix Server/.env");
 }
+
 const openai = new OpenAI({ apiKey: OPENAI_API_KEY });
+
 let OPENAI_OK = false;
 try {
-  await openai.models.list();
+  await openai.models.list(); // lightweight verification
   OPENAI_OK = true;
   console.log("[boot] OpenAI verification: OK");
 } catch (err) {
   console.warn("[boot] OpenAI verification failed:", err.status, err.message);
 }
 
+// quick health probe
 app.get("/api/_health/openai", async (_req, res) => {
   try {
     const models = await openai.models.list();
@@ -421,7 +272,8 @@ app.get("/api/_health/openai", async (_req, res) => {
   }
 });
 
-/* ================================ CHATS =============================== */
+/* ============================== CHATS ============================ */
+
 app.get("/api/chats", requireAuth, async (req, res) => {
   const chats = await Chat.find({ user: req.userId })
     .select("_id title updatedAt")
@@ -500,30 +352,36 @@ app.post("/api/chats/:id/messages", requireAuth, async (req, res) => {
   }
 });
 
-/* =============================== MEDICINES ============================ */
+/* ============================ MEDICINES =========================== */
+
 function parseDateOnly(d) {
   if (!d) return null;
   const dt = new Date(d);
   if (isNaN(dt.getTime())) return null;
-  dt.setHours(0, 0, 0, 0);
+  dt.setHours(0, 0, 0, 0); // normalize to date-only
   return dt;
 }
 
+// List medicines (with backwards-compat for legacy scheduleText)
 app.get("/api/medicines", requireAuth, async (req, res) => {
   const raw = await Medicine.find({ user: req.userId }).sort({ updatedAt: -1 }).lean();
+  // Fallback: if some old docs still have scheduleText (from previous schema), surface it as schedule
   const meds = raw.map((m) => {
-    if (!m.schedule && m.scheduleText) m.schedule = m.scheduleText;
+    if (!m.schedule && m.scheduleText) {
+      m.schedule = m.scheduleText;
+    }
     if (m.scheduleText !== undefined) delete m.scheduleText;
     return m;
   });
   res.json(meds);
 });
 
+// Create medicine
 app.post("/api/medicines", requireAuth, async (req, res) => {
   try {
     const {
       name,
-      schedule = "",
+      schedule = "",           // ✅ now matches client
       mealTiming = "Before meal",
       timesPerDay = 1,
       times = [],
@@ -562,17 +420,28 @@ app.post("/api/medicines", requireAuth, async (req, res) => {
   }
 });
 
+// Update medicine
 app.put("/api/medicines/:id", requireAuth, async (req, res) => {
   try {
     const id = req.params.id;
     const update = {};
-    const allowed = ["name", "schedule", "mealTiming", "timesPerDay", "times", "startDate", "endDate", "remindersOn"];
+    const allowed = [
+      "name",
+      "schedule",       // ✅ allow updating schedule
+      "mealTiming",
+      "timesPerDay",
+      "times",
+      "startDate",
+      "endDate",
+      "remindersOn",
+    ];
     for (const k of allowed) {
       if (req.body[k] !== undefined) {
         update[k] = k === "schedule" ? String(req.body[k] || "").trim() : req.body[k];
       }
     }
 
+    // quick validations
     if (update.mealTiming && !["Before meal", "After meal"].includes(update.mealTiming)) {
       return res.status(400).json({ message: "Invalid mealTiming" });
     }
@@ -590,7 +459,11 @@ app.put("/api/medicines/:id", requireAuth, async (req, res) => {
       return res.status(400).json({ message: "times length must equal timesPerDay" });
     }
 
-    const doc = await Medicine.findOneAndUpdate({ _id: id, user: req.userId }, { $set: update }, { new: true });
+    const doc = await Medicine.findOneAndUpdate(
+      { _id: id, user: req.userId },
+      { $set: update },
+      { new: true }
+    );
     if (!doc) return res.status(404).json({ message: "Not found" });
     res.json(doc);
   } catch (e) {
@@ -599,11 +472,12 @@ app.put("/api/medicines/:id", requireAuth, async (req, res) => {
   }
 });
 
+// Delete medicine
 app.delete("/api/medicines/:id", requireAuth, async (req, res) => {
   try {
     const id = req.params.id;
     const del = await Medicine.findOneAndDelete({ _id: id, user: req.userId });
-  if (!del) return res.status(404).json({ message: "Not found" });
+    if (!del) return res.status(404).json({ message: "Not found" });
     res.json({ ok: true });
   } catch (e) {
     console.error(e);
@@ -611,153 +485,12 @@ app.delete("/api/medicines/:id", requireAuth, async (req, res) => {
   }
 });
 
-/* =========================== GUARDIAN FLOWS ========================== */
-// Start: parent submits name, email, password, childEmail
-app.post("/api/guardian/start", async (req, res) => {
-  try {
-    const { name, email, password, childEmail } = req.body || {};
-    if (!name || !email || !password || !childEmail)
-      return res.status(400).json({ message: "All fields are required" });
+/* ============================= HEALTH ============================ */
 
-    const parentEmail = normEmail(email);
-    const childEmailNorm = normEmail(childEmail);
-
-    const child = await User.findOne({
-      email: { $regex: `^${escapeRegex(childEmailNorm)}$`, $options: "i" },
-    });
-    if (!child) return res.status(404).json({ message: "Child account not found" });
-
-    const passwordHash = await bcrypt.hash(password, 10);
-    const code = makeCode();
-    const codeHash = await bcrypt.hash(code, 10);
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-    await GuardianPending.deleteMany({ email: parentEmail });
-
-    const pending = await GuardianPending.create({
-      name: String(name).trim(),
-      email: parentEmail,
-      passwordHash,
-      child: child._id,
-      codeHash,
-      expiresAt,
-    });
-
-    // send email to child
-    const subject = "Elderlyze: Approve parent/guardian access";
-    const body =
-      `Hello ${child.name || ""},\n\n` +
-      `Someone is requesting guardian access to your Elderlyze account.\n\n` +
-      `Parent name: ${name}\nParent email: ${parentEmail}\n\n` +
-      `If you approve, share this code with them:\n\n` +
-      `    ${code}\n\n` +
-      `This code expires in 15 minutes.\n\n— Elderlyze`;
-
-    await sendMail({ to: child.email, subject, body });
-
-    res.status(201).json({ pendingId: pending._id, expiresAt });
-  } catch (e) {
-    console.error("guardian/start", e);
-    res.status(500).json({ message: e.message || "Failed to start guardian registration" });
-  }
-});
-
-// Verify: parent submits pendingId + code
-app.post("/api/guardian/verify", async (req, res) => {
-  try {
-    const { pendingId, code } = req.body || {};
-    if (!pendingId || !code) return res.status(400).json({ message: "pendingId and code required" });
-
-    const p = await GuardianPending.findById(pendingId);
-    if (!p) return res.status(404).json({ message: "Request not found or expired" });
-    if (p.expiresAt < new Date()) {
-      await p.deleteOne();
-      return res.status(400).json({ message: "Code expired" });
-    }
-    if (p.attempts >= 5) {
-      await p.deleteOne();
-      return res.status(429).json({ message: "Too many attempts" });
-    }
-
-    const ok = await bcrypt.compare(String(code).trim(), p.codeHash);
-    if (!ok) {
-      p.attempts += 1;
-      await p.save();
-      return res.status(400).json({ message: "Invalid code" });
-    }
-
-    // create or fetch parent user (email already normalized in pending)
-    let parent = await User.findOne({ email: { $regex: `^${escapeRegex(p.email)}$`, $options: "i" } });
-    if (!parent) {
-      parent = await User.create({ name: p.name, email: p.email, password: p.passwordHash });
-    }
-
-    await GuardianLink.updateOne(
-      { guardian: parent._id, child: p.child },
-      { $setOnInsert: { guardian: parent._id, child: p.child, status: "active" } },
-      { upsert: true }
-    );
-
-    await p.deleteOne();
-    res.json({ ok: true });
-  } catch (e) {
-    console.error("guardian/verify", e);
-    res.status(500).json({ message: "Failed to verify code" });
-  }
-});
-
-// List children a parent can view
-app.get("/api/guardian/children", requireAuth, async (req, res) => {
-  const links = await GuardianLink.find({ guardian: req.userId, status: "active" }).lean();
-  const childIds = links.map((l) => l.child);
-  const children = await User.find({ _id: { $in: childIds } }).select("name email").lean();
-  res.json(children);
-});
-
-async function ensureGuardianOfChild(req, res, next) {
-  const { id } = req.params;
-  if (!mongoose.isValidObjectId(id)) return res.status(400).json({ message: "Invalid child id" });
-  const link = await GuardianLink.findOne({ guardian: req.userId, child: id, status: "active" });
-  if (!link) return res.status(403).json({ message: "Not authorized for this child" });
-  next();
-}
-
-// Compact activity summary for a child
-app.get("/api/guardian/child/:id/summary", requireAuth, ensureGuardianOfChild, async (req, res) => {
-  const childId = req.params.id;
-  const [user, profile, meds, settings, lastAlert] = await Promise.all([
-    User.findById(childId).select("name email").lean(),
-    Profile.findOne({ user: childId }).lean(),
-    Medicine.find({ user: childId }).select("name timesPerDay times startDate endDate remindersOn updatedAt").lean(),
-    SOSSettings.findOne({ user: childId }).lean(),
-    SOSAlert.findOne({ user: childId }).sort({ createdAt: -1 }).lean(),
-  ]);
-
-  res.json({
-    child: user,
-    profile: profile
-      ? {
-          phone: profile.phone || "",
-          address: profile.address || "",
-          emergencyContact: profile.emergencyContact || "",
-          medicalInfo: profile.medicalInfo || "",
-          dob: profile.dob || null,
-        }
-      : null,
-    medicines: meds,
-    sos: {
-      autoEnabled: settings?.autoEnabled ?? false,
-      inactivityHours: settings?.inactivityHours ?? 3,
-      lastHeartbeatAt: settings?.lastHeartbeatAt || null,
-      lastAlertAt: lastAlert?.createdAt || null,
-    },
-  });
-});
-
-/* =============================== HEALTH ============================== */
 app.get("/", (_req, res) => res.send("ok"));
 
-/* ================================= BOOT =============================== */
+/* ============================== BOOT ============================= */
+
 (async () => {
   try {
     if (!MONGO_URI) throw new Error("MONGO_URI is empty");
